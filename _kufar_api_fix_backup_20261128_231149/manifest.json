@@ -1,0 +1,14 @@
+﻿{
+    "created_at":  "2026-11-28T23:11:49.9300224+03:00",
+    "project_root":  "W:\\c2c-risk-analyzer-audited",
+    "created_files":  [
+
+                      ],
+    "replaced_files":  [
+                           "apps/scraper/services/kufar.py",
+                           "apps/scraper/tasks.py",
+                           "apps/scraper/views.py",
+                           "apps/scraper/test_scraper_rebuild.py",
+                           "templates/dashboard.html"
+                       ]
+}
