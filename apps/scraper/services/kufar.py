@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import json
+from datetime import datetime, timezone
 from decimal import Decimal
+from email.utils import parsedate_to_datetime
+from time import monotonic, sleep
 from urllib.parse import urljoin
 
 import httpx
@@ -11,6 +15,74 @@ from selectolax.lexbor import LexborHTMLParser
 from apps.listings.models import Listing, Platform
 from apps.scraper.services.common import classify_external_id, ids_fingerprint
 from apps.scraper.utils import emit_scraper_progress, scraper_stop_requested
+
+
+class KufarCardRateLimited(Exception):
+    def __init__(self, retry_after):
+        self.retry_after = retry_after
+
+
+class KufarDescriptionLoader:
+    REQUEST_INTERVAL = 1.5
+    RETRY_DELAY = 45
+    MAX_RETRY_WAIT = 60
+
+    def __init__(self, scraper, client, should_stop=None):
+        self.scraper = scraper
+        self.client = client
+        self.should_stop = should_stop
+        self.next_request_at = 0.0
+        self.attempts = 0
+        self.first_rate_limit_at = None
+        self.rate_limited = 0
+        self.retries = 0
+        self.blocked = False
+
+    @classmethod
+    def retry_delay(cls, value):
+        if value:
+            try:
+                delay = int(value)
+            except ValueError:
+                try:
+                    date = parsedate_to_datetime(value)
+                    if date.tzinfo is None:
+                        date = date.replace(tzinfo=timezone.utc)
+                    delay = (date - datetime.now(timezone.utc)).total_seconds()
+                except (ValueError, TypeError, OverflowError):
+                    delay = cls.RETRY_DELAY
+            return max(cls.RETRY_DELAY, delay)
+        return cls.RETRY_DELAY
+
+    def wait(self):
+        while not scraper_stop_requested(self.should_stop):
+            delay = self.next_request_at - monotonic()
+            if delay <= 0:
+                return True
+            sleep(min(delay, 1))
+        return False
+
+    def fetch(self, url):
+        if self.blocked or not url:
+            return ""
+        for retry in (False, True):
+            if not self.wait():
+                return ""
+            self.attempts += 1
+            self.retries += int(retry)
+            self.next_request_at = monotonic() + self.REQUEST_INTERVAL
+            try:
+                return self.scraper.fetch_full_description(self.client, url)
+            except KufarCardRateLimited as exc:
+                self.rate_limited += 1
+                if self.first_rate_limit_at is None:
+                    self.first_rate_limit_at = self.attempts
+                delay = self.retry_delay(exc.retry_after)
+                if retry or delay > self.MAX_RETRY_WAIT:
+                    self.blocked = True
+                    return ""
+                self.next_request_at = max(self.next_request_at, monotonic() + delay)
+        return ""
 
 
 class KufarScraper:
@@ -75,22 +147,37 @@ class KufarScraper:
             return ""
         try:
             response = client.get(url, timeout=10.0)
-            if response.status_code != 200:
-                return ""
+        except httpx.RequestError:
+            return ""
+        if response.status_code == 429:
+            raise KufarCardRateLimited(response.headers.get("Retry-After"))
+        if response.status_code != 200:
+            return ""
+        try:
             tree = LexborHTMLParser(response.text)
             script = tree.css_first("script#__NEXT_DATA__")
             if script:
                 try:
-                    import json
                     payload = json.loads(script.text() or "{}")
-                    ad = payload.get("props", {}).get("pageProps", {}).get("ad", {})
-                    body = ad.get("body") or ad.get("description")
-                    if body:
-                        return str(body).strip()
-                except (ValueError, TypeError, AttributeError):
+                    props = payload["props"]
+                    candidates = (
+                        props.get("initialState", {}).get("adView", {}).get("data", {}),
+                        props.get("pageProps", {}).get("ad", {}),
+                    )
+                    for ad in candidates:
+                        if not isinstance(ad, dict):
+                            continue
+                        body = ad.get("body") or ad.get("description")
+                        if isinstance(body, str) and body.strip():
+                            return body.strip()
+                except (ValueError, KeyError, TypeError, AttributeError):
                     pass
-            desc_node = tree.css_first('[itemprop="description"]') or tree.css_first('[class*="description"]')
-            return desc_node.text(strip=True) if desc_node else ""
+            desc_node = (
+                tree.css_first('#adview-description-block [itemprop="description"]')
+                or tree.css_first('[itemprop="description"]')
+                or tree.css_first('[class*="description__content"]')
+            )
+            return "\n".join(filter(None, desc_node.text(separator="\n", strip=True).splitlines())) if desc_node else ""
         except Exception:
             return ""
 
@@ -128,6 +215,7 @@ class KufarScraper:
         invalid_rows = 0
         company_ads_skipped = 0
         saved_without_price = 0
+        description_stats = dict(full=0, short=0, missing=0, skipped_after_rate_limit=0)
         consecutive_no_new_pages = 0
         seen_in_run: set[str] = set()
         seen_cursors: set[str] = set()
@@ -149,6 +237,13 @@ class KufarScraper:
                 "invalid_rows": invalid_rows,
                 "company_ads_skipped": company_ads_skipped,
                 "saved_without_price": saved_without_price,
+                "description_stats": {
+                    **description_stats,
+                    "requests": descriptions.attempts,
+                    "first_rate_limit_at": descriptions.first_rate_limit_at,
+                    "rate_limited": descriptions.rate_limited,
+                    "retries": descriptions.retries,
+                },
                 "consecutive_no_new_pages": consecutive_no_new_pages,
                 "saved_count": saved_count,
                 "target_count": target_count,
@@ -157,14 +252,14 @@ class KufarScraper:
                 **extra,
             }
 
-        emit_scraper_progress(
-            progress_callback,
-            phase="starting",
-            message=f"Kufar: старт · категория ID {category_id or 'все'} · цель {target_count}",
-            **payload(),
-        )
-
         with httpx.Client(headers=self.HEADERS, timeout=20.0, follow_redirects=True) as client:
+            descriptions = KufarDescriptionLoader(self, client, should_stop)
+            emit_scraper_progress(
+                progress_callback,
+                phase="starting",
+                message=f"Kufar: старт · категория ID {category_id or 'все'} · цель {target_count}",
+                **payload(),
+            )
             for page_number in range(1, max_pages + 1):
                 if scraper_stop_requested(should_stop):
                     end_reason = "stop_requested"
@@ -290,7 +385,13 @@ class KufarScraper:
                             city = str(item.get("vl") or "")
 
                     short_description = str(ad.get("body_short") or "").strip()
-                    description = self.fetch_full_description(client, ad_url) or short_description
+                    if descriptions.blocked:
+                        description_stats["skipped_after_rate_limit"] += 1
+                    full_description = descriptions.fetch(ad_url)
+                    if scraper_stop_requested(should_stop):
+                        end_reason = "stop_requested"
+                        break
+                    description = full_description or short_description
                     defaults = {
                         "url": ad_url,
                         "title": title,
@@ -319,6 +420,12 @@ class KufarScraper:
                     if created:
                         saved_count += 1
                         page_saved += 1
+                        if full_description:
+                            description_stats["full"] += 1
+                        elif short_description:
+                            description_stats["short"] += 1
+                        else:
+                            description_stats["missing"] += 1
                         if price is None:
                             saved_without_price += 1
                             page_without_price += 1

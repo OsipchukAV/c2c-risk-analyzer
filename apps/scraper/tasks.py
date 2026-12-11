@@ -35,6 +35,7 @@ DETAIL_FIELDS = (
     "invalid_topic_rows",
     "company_ads_skipped",
     "saved_without_price",
+    "description_stats",
     "consecutive_no_new_pages",
     "repeated_page_count",
     "page_diagnostics",

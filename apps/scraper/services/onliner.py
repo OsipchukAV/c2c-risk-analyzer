@@ -1,6 +1,7 @@
 import hashlib
 import re
 from decimal import Decimal
+from time import monotonic, sleep
 from urllib.parse import parse_qs, urljoin, urlparse
 
 import httpx
@@ -14,6 +15,40 @@ from apps.scraper.utils import (
 )
 
 
+class OnlinerDetailsLoader:
+    REQUEST_INTERVAL = 0.8
+
+    def __init__(self, client):
+        self.client = client
+        self.next_request_at = 0.0
+        self.attempts = 0
+        self.rate_limited = 0
+        self.consecutive_errors = 0
+
+    def fetch(self, external_id):
+        if self.rate_limited or self.consecutive_errors >= 3:
+            return "", []
+        delay = self.next_request_at - monotonic()
+        if delay > 0:
+            sleep(delay)
+        self.next_request_at = monotonic() + self.REQUEST_INTERVAL
+        self.attempts += 1
+        try:
+            response = self.client.get(
+                f"{OnlinerScraper.BASE_ORIGIN}viewtopic.php",
+                params={"t": external_id},
+                follow_redirects=False,
+                timeout=6,
+            )
+        except httpx.RequestError:
+            self.consecutive_errors += 1
+            return "", []
+        if response.status_code == 429:
+            self.rate_limited += 1
+        self.consecutive_errors = self.consecutive_errors + 1 if response.status_code >= 500 else 0
+        return OnlinerScraper.parse_topic_details(response.text) if response.status_code == 200 else ("", [])
+
+
 class OnlinerScraper:
     BASE_URL = "https://baraholka.onliner.by/viewforum.php"
     BASE_ORIGIN = "https://baraholka.onliner.by/"
@@ -23,6 +58,24 @@ class OnlinerScraper:
         "Accept-Language": "ru-RU,ru;q=0.9",
     }
     PAGE_SIZE = 50
+
+    @classmethod
+    def parse_topic_details(cls, html):
+        tree = LexborHTMLParser(html)
+        post = tree.css_first('.msgpost.msgfirst .msgpost-txt-i .content[id^="message_"]')
+        if post is None:
+            return "", []
+        text = "\n".join(line for line in post.text(separator="\n", strip=True).splitlines() if line.strip())
+        photos = []
+        for node in post.css("img.msgpost-img"):
+            src = node.attributes.get("src")
+            if not src:
+                continue
+            url = urljoin(cls.BASE_ORIGIN, src)
+            parsed = urlparse(url)
+            if parsed.scheme == "https" and parsed.hostname == "content.onliner.by" and url not in photos:
+                photos.append(url)
+        return text, photos
 
     @staticmethod
     def _topic_rows(tree):
@@ -151,6 +204,7 @@ class OnlinerScraper:
         repeated_in_run = 0
         invalid_topic_rows = 0
         saved_without_price = 0
+        description_stats = dict(full=0, short=0, missing=0)
         consecutive_no_new_pages = 0
         repeated_page_count = 0
         unique_topics_seen = set()
@@ -177,6 +231,11 @@ class OnlinerScraper:
                 "invalid_topic_rows": invalid_topic_rows,
                 "invalid_rows": invalid_topic_rows,
                 "saved_without_price": saved_without_price,
+                "description_stats": {
+                    **description_stats,
+                    "requests": details.attempts,
+                    "rate_limited": details.rate_limited,
+                },
                 "saved_count": saved_count,
                 "target_count": target_count,
                 "consecutive_no_new_pages": consecutive_no_new_pages,
@@ -185,6 +244,7 @@ class OnlinerScraper:
             }
 
         with httpx.Client(headers=self.HEADERS, timeout=20.0, follow_redirects=True) as client:
+            details = OnlinerDetailsLoader(client)
             for page_index in range(max_pages):
                 if saved_count >= target_count:
                     end_reason = "target_reached"
@@ -314,7 +374,13 @@ class OnlinerScraper:
                     )
 
                     desc_node = row.css_first("p.ba-description")
-                    description = desc_node.text(strip=True) if desc_node else ""
+                    short_description = desc_node.text(strip=True) if desc_node else ""
+                    full_description, photos = details.fetch(external_id)
+                    if scraper_stop_requested(should_stop):
+                        end_reason = "stop_requested"
+                        break
+                    description = full_description or short_description
+                    description_source = "full" if full_description else "short" if short_description else "missing"
 
                     city_node = row.css_first("p.ba-signature strong")
                     city = city_node.text(strip=True) if city_node else ""
@@ -347,6 +413,8 @@ class OnlinerScraper:
 
                     img_node = row.css_first("td.ph img") or row.css_first("img")
                     image_url = img_node.attributes.get("src") if img_node else None
+                    if photos:
+                        image_url = photos[0]
                     date_node = row.css_first("p.ba-post-up")
                     pub_date = parse_russian_date(date_node.text(strip=True)) if date_node else None
 
@@ -367,10 +435,13 @@ class OnlinerScraper:
                             "forum_id": forum_id,
                             "scraper_page_start": current_offset,
                             "scraper_page_number": page_number,
+                            "description_source": description_source,
+                            "photo_urls": photos,
                         },
                     )
                     saved_count += 1
                     page_saved += 1
+                    description_stats[description_source] += 1
                     if price is None:
                         saved_without_price += 1
 

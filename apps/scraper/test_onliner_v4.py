@@ -19,6 +19,24 @@ class FakeTree:
 
 
 class OnlinerPaginationTests(SimpleTestCase):
+    def test_detail_uses_the_first_post_and_its_photos(self):
+        text, photos = OnlinerScraper.parse_topic_details("""
+            <p class="ba-description">Краткое описание</p>
+            <li class="msgpost"><div class="content" id="message_2">Ответ</div></li>
+            <li class="msgpost msgfirst"><div class="msgpost-txt-i">
+              <div class="content" id="message_1">
+                <p>Продам видеокарту</p><p>Самовывоз</p>
+                <img class="msgpost-img" src="https://content.onliner.by/fleamarket/a.jpg">
+                <img class="msgpost-img" src="https://content.onliner.by/fleamarket/b.jpg">
+              </div>
+            </div></li>
+        """)
+        self.assertEqual(text, "Продам видеокарту\nСамовывоз")
+        self.assertEqual(photos, [
+            "https://content.onliner.by/fleamarket/a.jpg",
+            "https://content.onliner.by/fleamarket/b.jpg",
+        ])
+
     def test_reads_only_offsets_for_requested_forum(self):
         tree = FakeTree([
             "/viewforum.php?f=1178&start=0",
