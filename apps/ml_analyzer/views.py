@@ -3,7 +3,9 @@ from collections import defaultdict
 
 from celery.result import AsyncResult
 from django.db import connection
-from django.db.models import Avg, Count, Max, Q
+from django.db.models import Avg, Case, Count, F, FloatField, Max, Q, When
+from django.db.models.fields.json import KeyTextTransform
+from django.db.models.functions import Cast
 from django.contrib.auth.decorators import login_required
 from django.shortcuts import render
 from rest_framework import status, viewsets
@@ -27,6 +29,27 @@ class ListingViewSet(viewsets.ReadOnlyModelViewSet):
     filterset_fields = ["platform", "city"]
     search_fields = ["title", "description", "seller_name", "external_id"]
     ordering_fields = ["scraped_at", "published_at", "price", "risk_assessment__risk_score"]
+
+    def filter_queryset(self, queryset):
+        queryset = super().filter_queryset(queryset)
+        order = self.request.query_params.get("ordering", "")
+        field = order.removeprefix("-")
+        if self.action != "list" or field not in {"risk", "anomaly"}:
+            return queryset
+
+        completed = Q(risk_assessment__status=RiskAssessment.Status.COMPLETED)
+        if field == "anomaly":
+            queryset = queryset.alias(
+                listing_anomaly_text=KeyTextTransform("anomaly_score", "risk_assessment__markers")
+            )
+            completed &= Q(listing_anomaly_text__regex=r"^[0-9]+([.][0-9]+)?$")
+            value = Cast("listing_anomaly_text", FloatField())
+        else:
+            value = F("risk_assessment__risk_score")
+        queryset = queryset.alias(listing_order_score=Case(When(completed, then=value), output_field=FloatField()))
+        score = F("listing_order_score")
+        ordered_score = score.desc(nulls_last=True) if order.startswith("-") else score.asc(nulls_last=True)
+        return queryset.order_by(ordered_score, "-pk")
 
     @action(detail=True, methods=["post"], permission_classes=[IsAdminUser])
     def analyze(self, request, pk=None):
