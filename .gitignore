@@ -8,5 +8,7 @@ staticfiles/
 media/
 .pytest_cache/
 .coverage
-.idea/
+.idea/*
+!.idea/modules.xml
+!.idea/c2c-risk-analyzer-audited-main.iml
 .vscode/
