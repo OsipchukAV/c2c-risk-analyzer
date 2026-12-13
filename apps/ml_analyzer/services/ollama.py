@@ -23,6 +23,10 @@ class OllamaError(RuntimeError):
     """Raised when Ollama is unavailable or returns an invalid model response."""
 
 
+class OllamaUnavailable(OllamaError):
+    """The service or the selected model cannot accept requests."""
+
+
 class OllamaClient:
     def __init__(self):
         self.base_url = settings.OLLAMA_BASE_URL.rstrip("/")
@@ -77,9 +81,13 @@ class OllamaClient:
         try:
             with httpx.Client(timeout=settings.OLLAMA_TIMEOUT) as client:
                 response = client.post(f"{self.base_url}/api/chat", json=payload)
+                if response.status_code in {404, 429, 500, 502, 503, 504}:
+                    raise OllamaUnavailable(f"Ollama: HTTP {response.status_code}")
                 response.raise_for_status()
             raw = response.json().get("message", {}).get("content", "")
             data = json.loads(raw)
+        except httpx.TransportError as exc:
+            raise OllamaUnavailable(f"Нет связи с Ollama: {exc}") from exc
         except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError) as exc:
             raise OllamaError(f"Не удалось получить корректный ответ Ollama: {exc}") from exc
 

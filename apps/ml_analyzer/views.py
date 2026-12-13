@@ -262,7 +262,7 @@ def analyze_batch(request):
         }, status=202)
 
     result = analyze_listing_batch(queryset=Listing.objects.filter(pk__in=listing_ids_to_process), limit=len(listing_ids_to_process))
-    return Response(result, status=200)
+    return Response(result, status=503 if result.get("stopped") else 200)
 
 
 @api_view(["GET"])

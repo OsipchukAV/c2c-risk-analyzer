@@ -1,9 +1,15 @@
+import time
+
 from django.db import transaction
 
 from apps.listings.models import Listing, RiskAssessment
 from .anomaly import AnomalyDetector
 from .features import extract_markers
-from .ollama import OllamaClient
+from .ollama import OllamaClient, OllamaUnavailable
+
+
+RETRY_INTERVAL = 10
+MAX_OUTAGE_SECONDS = 120
 
 
 def combine_risk_scores(llm_score, anomaly_score):
@@ -24,6 +30,7 @@ class ListingAnalyzer:
     def analyze(self, listing: Listing, anomaly_score=None, anomaly_meta=None):
         with transaction.atomic():
             assessment, _ = RiskAssessment.objects.select_for_update().get_or_create(listing=listing)
+            previous_status = assessment.status
             assessment.status = RiskAssessment.Status.PROCESSING
             assessment.save(update_fields=["status"])
 
@@ -62,6 +69,11 @@ class ListingAnalyzer:
             assessment.raw_response = llm["raw_response"]
             assessment.save()
             return assessment
+        except OllamaUnavailable:
+            RiskAssessment.objects.filter(
+                pk=assessment.pk, status=RiskAssessment.Status.PROCESSING
+            ).update(status=previous_status)
+            raise
         except Exception as exc:
             assessment.status = RiskAssessment.Status.FAILED
             assessment.explanation = str(exc)[:4000]
@@ -98,14 +110,7 @@ def analyze_listing_batch(queryset=None, limit=None, progress_callback=None):
         "phase": "starting" if total else "finished",
     })
 
-    for index, listing in enumerate(listings, start=1):
-        try:
-            analyzer.analyze(listing, anomaly_scores.get(listing.pk), anomaly_meta)
-            results["processed"] += 1
-        except Exception as exc:
-            results["failed"] += 1
-            results["errors"].append({"listing_id": listing.pk, "error": str(exc)[:1000]})
-
+    def report(listing, index, phase, message=""):
         emit_progress({
             "current": index,
             "total": total,
@@ -113,7 +118,36 @@ def analyze_listing_batch(queryset=None, limit=None, progress_callback=None):
             "failed": results["failed"],
             "current_listing_id": listing.pk,
             "current_title": listing.title[:180],
-            "phase": "finished" if index == total else "processing",
+            "phase": phase,
+            "message": message,
         })
+
+    for index, listing in enumerate(listings, start=1):
+        deadline = None
+        while True:
+            try:
+                analyzer.analyze(listing, anomaly_scores.get(listing.pk), anomaly_meta)
+            except OllamaUnavailable as exc:
+                if deadline is None:
+                    deadline = time.monotonic() + MAX_OUTAGE_SECONDS
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or progress_callback is None:
+                    results.update(
+                        stopped=True, remaining=total - index + 1,
+                        message=f"Анализ остановлен. Проверьте Ollama и выбранную модель. {exc}",
+                    )
+                    return results
+                delay = min(RETRY_INTERVAL, remaining)
+                report(listing, index - 1, "waiting_ollama",
+                       f"Ollama недоступна. Повтор через {delay:.0f} с. Проверьте запуск модели.")
+                time.sleep(delay)
+                continue
+            except Exception as exc:
+                results["failed"] += 1
+                results["errors"].append({"listing_id": listing.pk, "error": str(exc)[:1000]})
+            else:
+                results["processed"] += 1
+            break
+        report(listing, index, "finished" if index == total else "processing")
 
     return results

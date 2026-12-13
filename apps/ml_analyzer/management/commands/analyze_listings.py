@@ -1,4 +1,4 @@
-from django.core.management.base import BaseCommand
+from django.core.management.base import BaseCommand, CommandError
 from apps.listings.models import Listing, RiskAssessment
 from apps.ml_analyzer.services.analyzer import analyze_listing_batch
 
@@ -15,6 +15,8 @@ class Command(BaseCommand):
         if not options["all_listings"]:
             queryset = queryset.exclude(risk_assessment__status=RiskAssessment.Status.COMPLETED)
         result = analyze_listing_batch(queryset, limit=options["limit"])
+        if result.get("stopped"):
+            raise CommandError(f"{result['message']} Осталось: {result['remaining']}")
         self.stdout.write(self.style.SUCCESS(
             f"Готово. Успешно: {result['processed']}; ошибок: {result['failed']}"
         ))

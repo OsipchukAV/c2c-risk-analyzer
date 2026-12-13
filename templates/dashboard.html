@@ -882,6 +882,12 @@ function loadJobs() {
   catch (_) { return []; }
 }
 function saveJobs() {
+  const known = new Set(jobs.map(job => job.task_id));
+  jobs = jobs.flatMap(job => {
+    const replacements = job.result?.replacement_jobs;
+    if (!Array.isArray(replacements)) return [job];
+    return replacements.filter(item => !known.has(item.task_id));
+  });
   jobs = jobs.slice(0, 20);
   try { localStorage.setItem('c2c-analysis-jobs', JSON.stringify(jobs)); } catch (_) {}
   updateJobsBadge();
@@ -924,15 +930,33 @@ function renderJobs() {
   $('taskList').innerHTML = jobs.map(job => {
     const progress = job.progress || {};
     const total = Number(progress.total || job.listing_count || 0);
-    const current = Number(progress.current || 0);
-    const percent = total ? Math.min(100, current / total * 100) : (job.status === 'success' ? 100 : 0);
     const done = job.status === 'success';
-    const failed = job.status === 'failure';
-    const color = failed ? 'var(--red)' : done ? 'var(--green)' : 'var(--blue)';
-    const progressText = done ? `${job.result?.processed ?? current} обработано · ${job.result?.failed ?? progress.failed ?? 0} ошибок` : failed ? 'Задача завершилась с ошибкой' : `${current} из ${total || '—'} · ${percent.toFixed(0)}%`;
+    const stopped = done && job.result?.stopped;
+    const waiting = activeJob(job) && progress.phase === 'waiting_ollama';
+    const errors = Number(job.result?.failed ?? progress.failed ?? 0);
+    const current = done ? Number(job.result?.processed ?? progress.current ?? 0) + errors : Number(progress.current || 0);
+    const percent = total ? Math.min(100, current / total * 100) : 0;
+    let label = statusText(job.status);
+    let color = 'var(--blue)';
+    if (waiting || stopped) {
+      label = waiting ? 'Ожидание Ollama' : 'Анализ остановлен';
+      color = 'var(--yellow)';
+    } else if (done && errors) {
+      label = 'Завершён с ошибками';
+      color = 'var(--red)';
+    } else if (done) {
+      color = 'var(--green)';
+    } else if (job.status === 'failure') {
+      color = 'var(--red)';
+    }
+    const progressText = done
+      ? `${job.result?.processed ?? current} обработано · ${errors} ошибок` + (stopped ? ` · осталось ${job.result.remaining}` : '')
+      : `${current} из ${total || '—'} · ${percent.toFixed(0)}%`;
     const currentTitle = activeJob(job) && progress.current_title ? `Сейчас: ${progress.current_title}` : '';
-    const err = job.error ? `<div class="task-current" style="color:var(--red)">${escapeHtml(job.error)}</div>` : '';
-    return `<article class="task-card"><div class="task-top"><div><div class="task-name">${escapeHtml(selectionText(job.selection))} · ${Number(job.listing_count || 0)} объявлений</div><div class="task-meta">${escapeHtml(job.created_at || '')} · ${escapeHtml(job.platform ? platformName(job.platform) : 'Все площадки')}</div></div><div class="task-top-actions"><span class="pill" style="color:${color}">${escapeHtml(statusText(job.status))}</span>${historyDeleteButton(job)}</div></div><div class="task-progress"><span style="width:${percent}%;background:${color}"></span></div><div class="task-stats"><span>${escapeHtml(progressText)}</span></div>${currentTitle ? `<div class="task-current">${escapeHtml(currentTitle)}</div>` : ''}${err}<details class="task-meta"><summary>Подробности</summary>ID: ${escapeHtml(job.task_id)}</details></article>`;
+    const message = waiting ? progress.message : stopped ? job.result.message : job.error;
+    const err = message ? `<div class="task-current" style="color:${color}">${escapeHtml(message)}</div>` : '';
+    const barColor = done && !stopped ? 'var(--green)' : color;
+    return `<article class="task-card"><div class="task-top"><div><div class="task-name">${escapeHtml(selectionText(job.selection))} · ${Number(job.listing_count || 0)} объявлений</div><div class="task-meta">${escapeHtml(job.created_at || '')} · ${escapeHtml(job.platform ? platformName(job.platform) : 'Все площадки')}</div></div><div class="task-top-actions"><span class="pill" style="color:${color}">${escapeHtml(label)}</span>${historyDeleteButton(job)}</div></div><div class="task-progress"><span style="width:${percent}%;background:${barColor}"></span></div><div class="task-stats"><span>${escapeHtml(progressText)}</span></div>${currentTitle ? `<div class="task-current">${escapeHtml(currentTitle)}</div>` : ''}${err}<details class="task-meta"><summary>Подробности</summary>ID: ${escapeHtml(job.task_id)}</details></article>`;
   }).join('');
 }
 async function pollJobs() {
@@ -1341,6 +1365,10 @@ $('runLimit').addEventListener('input', updateRunPreview);
 const initialTab = location.hash.replace('#','');
 if (['dashboard','progress','launch','scrape','database'].includes(initialTab)) switchTab(initialTab);
 refreshDashboard(); checkHealth();
+if (jobs.some(job => job.result?.replacement_jobs)) {
+  saveJobs();
+  renderJobs();
+}
 if (jobs.some(activeJob)) pollJobs();
 renderScrapeJobs(); updateScrapePlatformCards();
 if (scrapeJobs.some(activeJob)) pollScrapeJobs();
